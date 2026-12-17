@@ -30,36 +30,75 @@ button:focus-visible { outline: 4px solid var(--ink); outline-offset: 6px; }
 .tools { display: flex; gap: 12px; }
 .tools button { min-height: 44px; padding: 8px 18px; border: 2px solid currentColor; border-radius: 8px; background: none; color: inherit; font-weight: 600; }
 .tools button:disabled { opacity: .4; cursor: default; }
+#status { margin: 0; min-height: 1.5em; }
 @media (prefers-reduced-motion: reduce) { #plus { transition: none; } }
 </style>
 </head>
 <body>
 <h1>Nombre de fois que le prof l’a dit</h1>
-<output id="count" aria-live="polite">0</output>
+<output id="count" aria-live="polite">…</output>
 <button id="plus" type="button">« Jeunes<br>cadres<br>dynamiques »</button>
 <div class="tools">
-  <button id="minus" type="button">Annuler un clic</button>
-  <button id="reset" type="button">Remettre à zéro</button>
+  <button id="minus" type="button">Annuler mon clic</button>
 </div>
+<p id="status" role="status"></p>
 <script>
-const KEY = "jeunes-cadres-dynamiques";
+// Le total vit sur un service de comptage (Abacus). Ses compteurs publics ne savent
+// que monter, donc : total = clics - annulations.
+const API = "https://abacus.jasoncameron.dev";
+const NS = "jcd-640a7dad2a8d";
 const $ = id => document.getElementById(id);
-const read = () => { try { return Math.max(0, parseInt(localStorage.getItem(KEY), 10) || 0); } catch { return 0; } };
-let n = read();
+const server = { plus: null, minus: null }; // null = pas encore reçu
+const pending = { plus: 0, minus: 0 };      // clics en cours d'envoi
+let mine = 0;                               // clics faits ici, donc annulables
+let queue = Promise.resolve();
+
 function show() {
-  $("count").textContent = n.toLocaleString("fr-FR");
-  $("minus").disabled = $("reset").disabled = n === 0;
+  const ready = server.plus !== null && server.minus !== null;
+  $("count").textContent = ready
+    ? (server.plus + pending.plus - server.minus - pending.minus).toLocaleString("fr-FR") : "…";
+  $("plus").disabled = !ready;
+  $("minus").disabled = !ready || mine === 0;
 }
-function set(v) {
-  n = Math.max(0, v);
-  try { localStorage.setItem(KEY, n); } catch {}
+const say = text => { $("status").textContent = text; };
+
+// Les envois se suivent un par un pour que les réponses arrivent dans l'ordre
+function hit(key) {
+  pending[key]++;
+  mine += key === "plus" ? 1 : -1;
   show();
+  queue = queue.then(async () => {
+    try {
+      const r = await fetch(`${API}/hit/${NS}/${key}`, { signal: AbortSignal.timeout(10000) });
+      if (!r.ok) throw new Error(r.status);
+      server[key] = (await r.json()).value;
+      say("");
+    } catch {
+      mine -= key === "plus" ? 1 : -1;
+      say("Ce clic n’a pas été enregistré. Réessaie.");
+    }
+    pending[key]--;
+    show();
+  });
 }
-$("plus").onclick = () => { set(n + 1); navigator.vibrate?.(30); };
-$("minus").onclick = () => set(n - 1);
-$("reset").onclick = () => { if (confirm("Remettre le compteur à zéro ?")) set(0); };
-// Garde les onglets ouverts synchronisés
-addEventListener("storage", () => { n = read(); show(); });
+
+// Flux en direct : les clics des autres arrivent tout seuls
+function listen(key) {
+  const es = new EventSource(`${API}/stream/${NS}/${key}`);
+  es.onmessage = e => {
+    // Pendant un envoi, sa réponse fait foi (sinon le clic serait compté deux fois à l'écran)
+    if (!pending[key]) server[key] = JSON.parse(e.data).value;
+    if (server.plus !== null && server.minus !== null) say("");
+    show();
+  };
+  es.onerror = () => {
+    say("Connexion au compteur perdue, nouvel essai…");
+    if (es.readyState === EventSource.CLOSED) setTimeout(listen, 10000, key);
+  };
+}
+
+$("plus").onclick = () => { hit("plus"); navigator.vibrate?.(30); };
+$("minus").onclick = () => hit("minus");
 // La barre d'espace compte aussi, où que soit le focus (sauf sur un bouton)
 addEventListener("keydown", e => {
   if (e.code !== "Space" || e.target.closest("button")) return;
@@ -68,6 +107,8 @@ addEventListener("keydown", e => {
 });
 addEventListener("keyup", () => $("plus").classList.remove("down"));
 show();
+listen("plus");
+listen("minus");
 </script>
 </body>
 </html>
